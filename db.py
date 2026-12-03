@@ -191,6 +191,14 @@ def init():
             best_streak INTEGER NOT NULL DEFAULT 0,
             last_day INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(guild_id, user_id));
+
+        -- Opt-in bidaily-map pings. A row exists only while the user is subscribed,
+        -- so "no row" (the default for everyone) means notifications are OFF.
+        CREATE TABLE IF NOT EXISTS bidaily_subscriptions(
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            subscribed_at INTEGER NOT NULL,
+            PRIMARY KEY(guild_id, user_id));
         """
     )
     # Older releases created these two tables without their intended keys.
@@ -980,6 +988,43 @@ def record_streak_day(guild_id, user_id, day, grace_days=0):
         )
     return {"event": event, "current": cur, "best": best,
             "previous": previous, "grace_used": grace_used}
+
+
+# ---- Bidaily map notifications ----------------------------------------------
+def is_bidaily_subscribed(guild_id, user_id):
+    row = _conn.execute(
+        "SELECT 1 FROM bidaily_subscriptions WHERE guild_id=? AND user_id=?", (guild_id, user_id)
+    ).fetchone()
+    return row is not None
+
+
+def set_bidaily_subscription(guild_id, user_id, enabled):
+    """Turn a user's bidaily pings on or off (idempotent). Returns the new state."""
+    with _conn:
+        if enabled:
+            _conn.execute(
+                "INSERT OR IGNORE INTO bidaily_subscriptions(guild_id,user_id,subscribed_at) "
+                "VALUES(?,?,?)", (guild_id, user_id, int(time.time())),
+            )
+        else:
+            _conn.execute(
+                "DELETE FROM bidaily_subscriptions WHERE guild_id=? AND user_id=?",
+                (guild_id, user_id),
+            )
+    return bool(enabled)
+
+
+def toggle_bidaily_subscription(guild_id, user_id):
+    """Flip a user's subscription and return the new state (True = now subscribed)."""
+    return set_bidaily_subscription(guild_id, user_id, not is_bidaily_subscribed(guild_id, user_id))
+
+
+def bidaily_subscribers(guild_id):
+    rows = _conn.execute(
+        "SELECT user_id FROM bidaily_subscriptions WHERE guild_id=? ORDER BY subscribed_at,user_id",
+        (guild_id,),
+    ).fetchall()
+    return [int(r[0]) for r in rows]
 
 
 # ---- daily leaderboard post tracking ----------------------------------

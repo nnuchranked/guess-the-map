@@ -331,7 +331,9 @@
     "guesspractice_description": "Submit a guess for your current unscored practice replay",
     "mychallenge_description": "Reopen the challenge image and current attempt you have already started",
     "mychallenge_mode_parameter": "Which started challenge to reopen; leave blank when only one is active",
-    "practice_release_parameter": "Which map from that date: the first or second chronological main-game post"
+    "practice_release_parameter": "Which map from that date: the first or second chronological main-game post",
+    "notify_description": "Turn pings for new bidaily maps on or off (off by default)",
+    "notify_enabled_parameter": "Optional: True = on, False = off. Leave blank to switch."
   },
   "admin": {
     "permission_body": "ADMIN: You need the Manage Server permission to use this command."
@@ -395,5 +397,14 @@
     "invalid_release": "Choose either the first or second map release.",
     "first_release_label": "First release",
     "second_release_label": "Second release"
+  },
+  "notify": {
+    "title": "🔔 Bidaily notifications",
+    "enabled": "Bidaily notifications enabled. You'll be pinged in the map channel whenever a new map is posted. Use **/notify** again to turn them off.",
+    "disabled": "Bidaily notifications disabled. You won't be pinged for new maps. Use **/notify** again to turn them back on.",
+    "error": "Something went wrong saving your setting. Please try again in a moment.",
+    "release_title": "🗺️ A new map is live!",
+    "release_description": "Think you can name it? Press **Start guessing** on the map post.\n\nNext map <t:{next_reset}:R>.",
+    "button_go": "Go to map"
   }
 }

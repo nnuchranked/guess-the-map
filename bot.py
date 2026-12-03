@@ -258,6 +258,7 @@ class GuessBot(discord.Client):
         self.map_pick_locks = {}                      # guild_id -> asyncio.Lock
         self.session = None
         self.guess_mention = "**/guess**"             # becomes a clickable </guess:id> after the commands sync
+        self._notify_tasks = set()                   # keeps background ping tasks alive
         self._index = []                              # autocomplete index (rebuilt when self.maps changes)
         self._index_for = None
         self.leaderboard_posted = self._load_leaderboard_state()
@@ -298,6 +299,8 @@ class GuessBot(discord.Client):
         self.tree.add_command(make_guesschallenge_command(self))
         self.tree.add_command(make_guessinfinite_command(self))
         self.tree.add_command(make_practice_guess_command(self))
+        if config.BIDAILY_NOTIFY_ENABLED:
+            self.tree.add_command(make_notify_command(self))
         if guild:
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
@@ -2038,12 +2041,12 @@ class GuessBot(discord.Client):
         """Serialize map starts in a channel to prevent duplicate concurrent rounds."""
         lock = self.round_locks.setdefault(channel.id, asyncio.Lock())
         async with lock:
-            error = await self._start_round_locked(channel)
+            error = await self._start_round_locked(channel, notify=config.NOTIFY_ON_MANUAL_NEWMAP)
             if not error and advance_schedule:
                 db.schedule_next(channel.guild.id, next_reset())
             return error
 
-    async def _start_round_locked(self, channel):
+    async def _start_round_locked(self, channel, notify=True):
         """Post a new map in `channel`; caller must hold its per-channel lock."""
         picked = await self.pick_map(channel.guild.id)
         if not picked:
@@ -2075,7 +2078,78 @@ class GuessBot(discord.Client):
         )
         db.save_round(channel.id, channel.guild.id, game_map["id"], message.id, started_at)
         self.prewarm_round(path)
+        if notify and config.BIDAILY_NOTIFY_ENABLED:
+            self._spawn_notify(channel, message)      # background: never delays the schedule
         return None
+
+    def _spawn_notify(self, channel, message):
+        task = asyncio.create_task(self._notify_subscribers(channel, message))
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
+
+    async def _notify_subscribers(self, channel, message):
+        """Ping every opted-in member of this server about the map that was just posted.
+
+        Only subscribers are mentioned (AllowedMentions lists them explicitly). Members who
+        left are pruned, members who can't see the channel are skipped, and any Discord
+        error is logged instead of raised, so a failed ping can never break map releases.
+        """
+        try:
+            guild = channel.guild
+            user_ids = db.bidaily_subscribers(guild.id)
+            if not user_ids:
+                return
+            members = []
+            for uid in user_ids:
+                member = guild.get_member(uid)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(uid)
+                    except discord.NotFound:              # user left the server
+                        if config.NOTIFY_PRUNE_LEFT_MEMBERS:
+                            db.set_bidaily_subscription(guild.id, uid, False)
+                        continue
+                    except discord.HTTPException as exc:  # keep them subscribed, try next release
+                        log.warning("Bidaily notify: couldn't look up user %s: %s", uid, exc)
+                        continue
+                if member.bot or not channel.permissions_for(member).view_channel:
+                    continue                              # a mention wouldn't reach them anyway
+                members.append(member)
+
+            # Mentions only ping from the message's plain `content`, so they go there; the
+            # styled embed and the link button ride along on the first message.
+            size = config.NOTIFY_MAX_MENTIONS_PER_MESSAGE
+            for start in range(0, len(members), size):
+                batch = members[start:start + size]
+                send_kwargs = {}
+                if start == 0:
+                    send_kwargs["embed"] = self.text_embed(
+                        self.t("notify.release_description", next_reset=next_reset()),
+                        title=self.t("notify.release_title"), colour=discord.Colour.gold(),
+                    )
+                    view = discord.ui.View(timeout=None)
+                    view.add_item(discord.ui.Button(
+                        style=discord.ButtonStyle.link, url=message.jump_url,
+                        label=self.t("notify.button_go"),
+                    ))
+                    send_kwargs["view"] = view
+                try:
+                    await channel.send(
+                        " ".join(m.mention for m in batch),
+                        **send_kwargs,
+                        allowed_mentions=discord.AllowedMentions(
+                            users=batch, roles=False, everyone=False, replied_user=False
+                        ),
+                    )
+                except discord.Forbidden:
+                    log.warning("Bidaily notify: no permission to send in channel %s", channel.id)
+                    return
+                except discord.HTTPException as exc:
+                    log.warning("Bidaily notify: batch failed in channel %s: %s", channel.id, exc)
+                if start + size < len(members):
+                    await asyncio.sleep(config.NOTIFY_CHUNK_DELAY_SECONDS)
+        except Exception:  # noqa: BLE001 - notifications are best-effort
+            log.exception("Bidaily notifications failed for channel %s", getattr(channel, "id", "?"))
 
     async def retire_post(self, channel, rnd):
         """Remove the button and the now-stale 'Next map <countdown>' line from a finished map's post."""
@@ -2953,6 +3027,32 @@ def make_group(bot):
         )
 
     return group
+
+
+def make_notify_command(bot):
+    @app_commands.command(name="notify", description=bot.t("commands.notify_description"))
+    @app_commands.describe(enabled=bot.t("commands.notify_enabled_parameter"))
+    @app_commands.guild_only()
+    async def notify(interaction: discord.Interaction, enabled: bool | None = None):
+        try:
+            if enabled is None:
+                state = db.toggle_bidaily_subscription(interaction.guild_id, interaction.user.id)
+            else:
+                state = db.set_bidaily_subscription(interaction.guild_id, interaction.user.id, enabled)
+        except Exception:  # noqa: BLE001 - tell the player instead of leaving the command hanging
+            log.exception("Could not update bidaily subscription for user %s", interaction.user.id)
+            await bot.send_text(
+                interaction, bot.t("notify.error"), title=bot.t("notify.title"),
+                ephemeral=True, colour=discord.Colour.red(),
+            )
+            return
+        await bot.send_text(
+            interaction, bot.t("notify.enabled" if state else "notify.disabled"),
+            title=bot.t("notify.title"), ephemeral=True,
+            colour=discord.Colour.green() if state else discord.Colour.orange(),
+        )
+
+    return notify
 
 
 def make_guess_command(bot):
