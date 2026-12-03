@@ -2169,18 +2169,50 @@ class GuessBot(discord.Client):
         except discord.HTTPException as e:
             log.warning("Reply failed: %s", e)
 
-    async def _announce(self, channel, name, attempt, points):
+    async def _announce(self, channel, name, attempt, points, elapsed):
         """Public 'X solved it!' message that doesn't reveal the answer."""
         if not config.ANNOUNCE_CORRECT or channel is None or not self.msgs.has("main.announce_correct"):
             return
         try:
-            text = self.t("main.announce_correct", user=name, attempt=attempt, points=points)
+            text = self.t("main.announce_correct", user=name, attempt=attempt, points=points, elapsed=f"{elapsed:.1f}s")
             await channel.send(
                 embed=self.text_embed(text, title=self.t("main.announce_title")),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.HTTPException as e:
             log.warning("Announcement failed: %s", e)
+
+    def _placement_text(self, rank):
+        """Private 1st/2nd/3rd-solver line (empty when off or outside the top ranks)."""
+        if not rank or rank > getattr(config, "PLACEMENT_CALLOUT_RANKS", 0):
+            return ""
+        key = f"main.placement.{rank}"
+        return "\n" + self.t(key) if self.msgs.has(key) else ""
+
+    def _streak_text(self, guild_id, uid, solved):
+        """Private streak / welcome-back line, produced once per UTC day when a map is finished."""
+        if not getattr(config, "STREAK_ENABLED", False) or config.MAP_INTERVAL_HOURS > 24:
+            return ""                                  # with maps >24h apart a daily streak is unfair
+        if config.STREAK_REQUIRE_SOLVE and not solved:
+            return ""
+        today = datetime.now(timezone.utc).date().toordinal()
+        ev = db.record_streak_day(guild_id, uid, today, config.STREAK_GRACE_DAYS)
+        if not ev:
+            return ""
+        cur, best = ev["current"], ev["best"]
+        if ev["event"] == "reset" and ev["previous"] >= config.STREAK_COMEBACK_MIN_PREVIOUS:
+            return "\n\n" + self.t("main.streak_comeback", previous=ev["previous"], best=best)
+        if ev["event"] != "continued":
+            return "\n\n" + self.t("main.streak_started")
+        if cur in config.STREAK_MILESTONES:
+            text = self.t("main.streak_milestone", streak=cur, best=best)
+            bonus = config.STREAK_MILESTONE_BONUS_POINTS.get(cur)
+            if bonus:
+                db.add_points(guild_id, uid, bonus)
+                text += self.t("main.streak_bonus_line", bonus=f"{bonus:g}")
+            return "\n\n" + text
+        key = "main.streak_saved" if ev["grace_used"] else "main.streak_continued"
+        return "\n\n" + self.t(key, streak=cur, best=best)
 
     async def _player_state(self, interaction):
         """Checks shared by /guess and /pass. Returns (round, tries used) if this player can still
@@ -2255,8 +2287,10 @@ class GuessBot(discord.Client):
         uid = interaction.user.id
         correct = is_match(text, rnd.game_map)
         rnd.used[uid] = used + 1                      # count it before any await (no races)
+        solve_rank = 0
         if correct:
             rnd.solved.add(uid)
+            solve_rank = len(rnd.solved)             # 1 = first solver of this map
         db.set_attempt(rnd.channel_id, uid, used + 1, correct)
         started_playing_at = rnd.player_started_at.get(uid, 0)
         solve_time_ms = (
@@ -2284,9 +2318,11 @@ class GuessBot(discord.Client):
                     total=f"{total:g}", map_name=map_name,
                 )
                 msg += self.t("main.speed_bonus_line", bonus=f"{bonus:g}", elapsed=elapsed)
+                msg += self._placement_text(solve_rank)
+                msg += self._streak_text(rnd.guild_id, uid, True)
                 # the answer is shown ONLY to the person who guessed it
                 await self.reveal(interaction.channel, rnd, msg, interaction=interaction, ephemeral=True)
-                await self._announce(interaction.channel, name, used + 1, f"{points:g}")
+                await self._announce(interaction.channel, name, used + 1, f"{points:g}", elapsed)
                 return
 
             left = config.MAX_ATTEMPTS - (used + 1)
@@ -2295,6 +2331,7 @@ class GuessBot(discord.Client):
             else:
                 # final miss: reveal the map, but only to this player
                 msg = self.t("main.out_of_attempts", user=name, map_name=map_name)
+                msg += self._streak_text(rnd.guild_id, uid, False)
                 await self.reveal(interaction.channel, rnd, msg, interaction=interaction, ephemeral=True)
         except discord.HTTPException as e:
             log.warning("Guess response failed: %s", e)

@@ -182,6 +182,15 @@ def init():
             PRIMARY KEY(guild_id, user_id));
         CREATE INDEX IF NOT EXISTS infinite_streaks_rank_idx
             ON infinite_streaks(guild_id, best_streak DESC, current_streak DESC, user_id);
+
+        -- Daily play streak for the main game; last_day is a UTC date ordinal.
+        CREATE TABLE IF NOT EXISTS play_streaks(
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            current_streak INTEGER NOT NULL DEFAULT 0,
+            best_streak INTEGER NOT NULL DEFAULT 0,
+            last_day INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(guild_id, user_id));
         """
     )
     # Older releases created these two tables without their intended keys.
@@ -935,6 +944,42 @@ def top_infinite_streaks(guild_id, limit=10):
         sql += " LIMIT ?"
         params.append(max(0, int(limit)))
     return _conn.execute(sql, params).fetchall()
+
+
+# ---- Daily play streaks -----------------------------------------------------
+def record_streak_day(guild_id, user_id, day, grace_days=0):
+    """Count UTC day `day` (a date ordinal) for a player; once per day.
+
+    Returns None if the day was already counted. Otherwise a dict:
+    event ('started' | 'continued' | 'reset'), current, best, previous (streak before a
+    reset) and grace_used (True if missed days were forgiven).
+    """
+    with _conn:
+        row = _conn.execute(
+            "SELECT current_streak,best_streak,last_day FROM play_streaks "
+            "WHERE guild_id=? AND user_id=?", (guild_id, user_id),
+        ).fetchone()
+        if row is None:
+            event, cur, best, previous, grace_used = "started", 1, 1, 0, False
+        else:
+            cur0, best0, last = int(row[0]), int(row[1]), int(row[2])
+            if day <= last:
+                return None
+            gap = day - last
+            if gap <= 1 + max(0, int(grace_days)):
+                event, cur, previous, grace_used = "continued", cur0 + 1, 0, gap > 1
+            else:
+                event, cur, previous, grace_used = "reset", 1, cur0, False
+            best = max(best0, cur)
+        _conn.execute(
+            "INSERT INTO play_streaks(guild_id,user_id,current_streak,best_streak,last_day) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET "
+            "current_streak=excluded.current_streak, best_streak=excluded.best_streak, "
+            "last_day=excluded.last_day",
+            (guild_id, user_id, cur, best, day),
+        )
+    return {"event": event, "current": cur, "best": best,
+            "previous": previous, "grace_used": grace_used}
 
 
 # ---- daily leaderboard post tracking ----------------------------------
