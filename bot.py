@@ -299,8 +299,6 @@ class GuessBot(discord.Client):
         self.tree.add_command(make_guesschallenge_command(self))
         self.tree.add_command(make_guessinfinite_command(self))
         self.tree.add_command(make_practice_guess_command(self))
-        if config.BIDAILY_NOTIFY_ENABLED:
-            self.tree.add_command(make_notify_command(self))
         if guild:
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
@@ -3026,13 +3024,14 @@ def make_group(bot):
             title=bot.t("common_responses.reload_success_title"), ephemeral=True, colour=discord.Colour.green(),
         )
 
+    if config.BIDAILY_NOTIFY_ENABLED:
+        group.add_command(make_notify_command(bot))     # shows up as /guessmap notify
     return group
 
 
 def make_notify_command(bot):
     @app_commands.command(name="notify", description=bot.t("commands.notify_description"))
     @app_commands.describe(enabled=bot.t("commands.notify_enabled_parameter"))
-    @app_commands.guild_only()
     async def notify(interaction: discord.Interaction, enabled: bool | None = None):
         try:
             if enabled is None:
